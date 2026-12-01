@@ -6,10 +6,18 @@ dialog with mandatory settle delays, so ~21 days takes a long time.
 
 Headless `login` and `submit` have been run successfully against the live BNL
 tenant.  Login handles the organization picker, SSO form, DUO push and both
-post-DUO "Remember Device?" prompts before saving browser state.  Submission
-uses the confirmed Review action and the final `bpf-submit` button in the
+post-DUO "Remember Device?" prompts before saving browser state. Both browser
+modes use the full Chromium build; headless mode selects Playwright's
+`chromium` channel instead of its separate headless shell. Submission uses
+the confirmed Review action and the final `bpf-submit` button in the
 "Submit Time" popup.  The combined `workflow` command still has automated
 coverage only.
+
+In December 2026, headless login stalled after submitting SSO credentials
+without sending a DUO notification, while headed login worked. Switching
+headless launches from Playwright's separate headless shell to the full
+Chromium build fixed the live login. This update also made headless login and
+`workflow` the defaults; `--headed` remains available for visible SSO.
 
 This document is the prompt for the **next phase**: replacing the one-day-at-a-time
 entry with one of Workday's **bulk weekly** entry flows. It also records the
@@ -154,8 +162,10 @@ These are tenant- and version-sensitive (one flipped mid-session — see §5).
   name/id variants incl. ADFS, password by `type="password"`, submit button
   or Enter).
 - After credentials, **DUO** runs its own page/iframe; a "Send push" button
-  may need a click, then the user approves on their device.  Login completion
-  is detected by the URL returning to `myworkday.com` (poll, 180 s timeout).
+  may appear after the first page load. The login wait checks newly loaded
+  frames for this control and clicks it, then the user approves on their device.
+  Login completion is detected by the authenticated Workday shell (poll,
+  180 s timeout).
 
 ### Calendar page
 - Day cell: `[data-automation-id="calendarDateCell-{M}-{D}"]` where **M is
