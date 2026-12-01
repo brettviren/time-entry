@@ -115,7 +115,7 @@ class LoginConfig:
     to approve DUO on their device.
     """
 
-    mode: str = "headed"
+    mode: str = "headless"
     username: str = ""
     password_command: str | None = None
 
@@ -178,7 +178,7 @@ time_entry_url = "https://www.myworkday.com/bnl/d/task/XXXX$YYYYY.htmld"
 # supplies the password on its first stdout line; otherwise prompt securely
 # in the terminal. Never store the password itself in this file.
 [login]
-mode = "headed"
+mode = "headless"
 username = ""
 # password_command = "pass gov/bnl/domain"
 
@@ -973,11 +973,18 @@ async def _navigate_to_month(page, year: int, month: int) -> None:
     print(f"[warn] Stopped navigating after 24 clicks — may not be on {MONTH_NAMES[month]} {year}")
 
 
+async def _launch_chromium(pw, headless: bool):
+    """Use full Chromium for both visible and headless Workday sessions."""
+    if headless:
+        return await pw.chromium.launch(headless=True, channel="chromium")
+    return await pw.chromium.launch(headless=False)
+
+
 async def _do_login(home_url: str, auth_state_path: Path) -> None:
     from playwright.async_api import async_playwright
     async with async_playwright() as pw:
         try:
-            browser = await pw.chromium.launch(headless=False)
+            browser = await _launch_chromium(pw, headless=False)
         except Exception as e:
             print(f"Could not launch Chromium: {e}", file=sys.stderr)
             print("Install the matching browser:  time-entry install-browser", file=sys.stderr)
@@ -1042,6 +1049,13 @@ _REMEMBER_DEVICE_SKIP_SELECTORS = [
     '[data-automation-id="linkButton"]:has-text("Skip")',
 ]
 _WORKDAY_ACCOUNTS_SKIP_SELECTOR = 'button:has-text("Skip")'
+_DUO_PUSH_SELECTORS = [
+    'button:has-text("Send Me a Push")',
+    'button:has-text("Send a Push")',
+    'button:has-text("Push")',
+    'input[type="submit"][value*="Push"]',
+    '[role="button"]:has-text("Push")',
+]
 
 
 async def _wait_first_visible(page, selectors: list[str], timeout_s: float = 10.0):
@@ -1094,6 +1108,22 @@ async def _workday_session_ready(page) -> bool:
     return await _first_present(page, _WORKDAY_READY_SELECTORS) is not None
 
 
+async def _request_duo_push(page) -> bool:
+    """Click a visible Duo push control, including one in a late-loading frame."""
+    for frame in getattr(page, "frames", []):
+        push = await _first_currently_visible(frame, _DUO_PUSH_SELECTORS)
+        if push is None:
+            continue
+        try:
+            await push.click(timeout=5_000)
+            print("Requested a DUO push.")
+            return True
+        except Exception:
+            # Duo may navigate or replace its frame as the control is clicked.
+            pass
+    return False
+
+
 def _safe_browser_title(title: str) -> str:
     """Remove transient authentication secrets from URL-like page titles."""
     if title.startswith(("Loading http://", "Loading https://")):
@@ -1106,6 +1136,7 @@ async def _wait_for_workday_session(page, timeout_s: float) -> bool:
     attempts = max(1, int(timeout_s / 2))
     skipped_remember_device_pages: set[tuple[str, str]] = set()
     last_title = None
+    push_requested = False
     for attempt in range(attempts):
         try:
             title = _safe_browser_title(await page.title())
@@ -1120,6 +1151,9 @@ async def _wait_for_workday_session(page, timeout_s: float) -> bool:
 
         if await _workday_session_ready(page):
             return True
+
+        if not push_requested:
+            push_requested = await _request_duo_push(page)
 
         prompt_page = (page.url, title)
         if prompt_page not in skipped_remember_device_pages:
@@ -1163,7 +1197,7 @@ async def _do_login_headless(
     from playwright.async_api import async_playwright
     async with async_playwright() as pw:
         try:
-            browser = await pw.chromium.launch(headless=True)
+            browser = await _launch_chromium(pw, headless=True)
         except Exception as e:
             print(f"Could not launch Chromium: {e}", file=sys.stderr)
             print("Install the matching browser:  time-entry install-browser", file=sys.stderr)
@@ -1204,23 +1238,15 @@ async def _do_login_headless(
                 print("Credentials submitted.")
 
             if not already_logged_in:
-                # Best-effort: some DUO prompts wait for an explicit "Send push"
-                # click (possibly inside the DUO iframe) before notifying a device.
-                for frame in page.frames:
-                    push = frame.locator(
-                        'button:has-text("Push"), '
-                        'button:has-text("Send Me a Push")'
-                    )
-                    try:
-                        if await push.count() > 0:
-                            await push.first.click()
-                            print("Requested a DUO push.")
-                            break
-                    except Exception:
-                        pass
                 print("Approve the DUO request on your device; waiting for Workday ...")
 
             if not await _wait_for_workday_session(page, _DUO_TIMEOUT_S):
+                if await _first_currently_visible(page, _SSO_SELECTORS["password"]):
+                    print(
+                        "[warn] The SSO password form is still visible; "
+                        "check for a sign-in error with 'time-entry --headed workflow'.",
+                        file=sys.stderr,
+                    )
                 debug_path = auth_state_path.with_name("workday_login_debug.html")
                 try:
                     debug_path.write_text(await page.content(), encoding="utf-8")
@@ -1252,7 +1278,7 @@ async def _do_get(
     from playwright.async_api import async_playwright
     async with async_playwright() as pw:
         try:
-            browser = await pw.chromium.launch(headless=headless)
+            browser = await _launch_chromium(pw, headless=headless)
         except Exception as e:
             print(f"Could not launch Chromium: {e}", file=sys.stderr)
             print("Install the matching browser:  time-entry install-browser", file=sys.stderr)
@@ -1565,7 +1591,7 @@ async def _do_apply(
     from playwright.async_api import async_playwright
     async with async_playwright() as pw:
         try:
-            browser = await pw.chromium.launch(headless=headless)
+            browser = await _launch_chromium(pw, headless=headless)
         except Exception as e:
             print(f"Could not launch Chromium: {e}", file=sys.stderr)
             print("Install the matching browser:  time-entry install-browser", file=sys.stderr)
@@ -1629,7 +1655,7 @@ async def _do_submit(
 
     async with async_playwright() as pw:
         try:
-            browser = await pw.chromium.launch(headless=headless)
+            browser = await _launch_chromium(pw, headless=headless)
         except Exception as e:
             raise click.ClickException(
                 f"Could not launch Chromium: {e}. "
@@ -2296,10 +2322,11 @@ def cmd_workflow(
     config: Config,
     records: Records,
     records_path: Path,
-    headless: bool = False,
+    headless: bool = True,
+    login_headless: bool | None = True,
 ) -> None:
     """Run the interactive monthly workflow with destructive confirmation gates."""
-    cmd_login(auth_state, config)
+    cmd_login(auth_state, config, headless=login_headless)
     cmd_get(month_str, auth_state, config, records, headless=headless)
     cmd_plan(month_str, False, config, records, records_path)
     changes = cmd_diff(month_str, auth_state, config, records, headless=headless)
@@ -2359,7 +2386,7 @@ def cmd_workflow(
               help="Records JSON (default: ~/.local/state/time-entry/time-entry.json)")
 @click.option("--dry-run", is_flag=True, help="Compute but do not save")
 @click.option("--headless/--headed", default=None,
-              help="Hide/show Chromium (commands default headless; workflow headed)")
+              help="Hide/show Chromium (default: headless)")
 @click.option("--auth-state", "auth_state", type=click.Path(path_type=Path),
               default=lambda: _xdg_dir("state") / "time-entry-auth.json",
               help="Playwright auth-state JSON (default: ~/.local/state/time-entry/time-entry-auth.json)")
@@ -2550,7 +2577,8 @@ def workflow(ctx, month):
         config,
         records,
         ctx.obj["records_path"],
-        headless=_browser_headless(ctx, default=False),
+        headless=_browser_headless(ctx, default=True),
+        login_headless=_browser_headless(ctx, default=True),
     )
 
 
