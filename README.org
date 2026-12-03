@@ -142,6 +142,37 @@ are left untouched.  Preview with =time-entry --dry-run holidays=, restrict to
 particular years with =--year 2027= (repeatable), or read a saved copy of the
 page with =--file holidays.html=.
 
+* Vacation and other days off
+
+Weekends and the config's =days_off= are never planned.  In addition, =plan=
+leaves out:
+
+- Vacation found in Workday :: When =get= or =diff= reads a month, any day with
+  a /Submitted/ or /Approved/ "Vacation" calendar entry is recorded in the
+  state file =time-entry-time-off.json=.  The next =plan= of that month leaves
+  those days out and lists them.  Run =get= after requesting vacation, then
+  =plan= again (=workflow= already runs =get= before =plan=).  If a plan still
+  assigns project time to a vacation day, =diff= skips that day and warns that
+  the plan should be redone.
+- Days you exclude :: =--exclude= removes otherwise-available workdays, for
+  example vacation you have not yet requested in Workday:
+
+  #+begin_example
+  time-entry plan 2026-12 --exclude 21-23,28..31
+  time-entry plan 2026-12 --exclude 2026-12-21 --exclude 2026-12-22
+  time-entry workflow --exclude 21-23
+  #+end_example
+
+  Days are ISO dates or day-of-month numbers in the planned month; ranges use
+  =..= (or =-= between day numbers).  Exclusions are not remembered: a later
+  =plan= without =--exclude= puts the days back and prints a note.  Once the
+  vacation is requested in Workday, =get= picks it up and =--exclude= is no
+  longer needed.
+
+A partial-day vacation entry still removes the whole day from the plan.
+Days off are not charged to any project, so they do not count toward the
+fiscal-year percentages.
+
 * Files
 
 Configuration lives in =$XDG_CONFIG_HOME/time-entry/= (=~/.config/time-entry/=
@@ -159,6 +190,8 @@ which is where existing state may be found:
 - =time-entry-auth.json= :: the Playwright =storage_state= saved by =login=.
 - =time-entry-diff-YYYY-MM.json= :: the todo list written by =diff= and consumed
   by =apply=.
+- =time-entry-time-off.json= :: per-month vacation seen in Workday by =get= and
+  =diff=, read by =plan=.
 - =workday_*.html= :: page captures for debugging selectors, safe to delete.
 
 The config, records and auth-state paths can be overridden with top-level

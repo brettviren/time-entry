@@ -316,6 +316,113 @@ def test_compute_diff():
     assert all(c.target_hours == 8.0 for c in changes)
 
 
+def test_compute_diff_skips_time_off():
+    plan = {
+        date(2026, 7, 1): ("AAAAA", "Project A"),
+        date(2026, 7, 2): ("AAAAA", "Project A"),
+    }
+    entries = [
+        te.WorkdayDayEntry(day=date(2026, 7, 1), total_hours=8.0,
+                           time_off=te.TimeOff("Vacation", "Submitted", 8.0)),
+        te.WorkdayDayEntry(day=date(2026, 7, 2), total_hours=0.0),
+    ]
+    changes, matched, skipped = te._compute_diff(entries, plan)
+    assert matched == []
+    assert skipped == [date(2026, 7, 1)]
+    assert [c.day for c in changes] == [date(2026, 7, 2)]
+
+
+# ---------------------------------------------------------------------------
+# Time off (vacation) seen in Workday
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(("aria", "expected"), [
+    ("Submitted | Vacation | 8 Hours | Monday, December 21, 2026",
+     (date(2026, 12, 21), te.TimeOff("Vacation", "Submitted", 8.0))),
+    ("Approved | Vacation | 4 Hours | Tuesday, December 22, 2026",
+     (date(2026, 12, 22), te.TimeOff("Vacation", "Approved", 4.0))),
+    ("Not Submitted | Vacation | 8 Hours | Monday, December 21, 2026", None),
+    ("Approved | 12345 - SOME PROJECT | 8 Hours | Monday, December 21, 2026", None),
+    ("Not Submitted | Monthly Target Hours | 176 | Thursday, October 1, 2026", None),
+    ("Not Submitted | Holiday | 8 | Thursday, November 26, 2026", None),
+    ("Submitted | Vacation", None),
+    ("", None),
+])
+def test_parse_time_off_event(aria, expected):
+    assert te.parse_time_off_event(aria) == expected
+
+
+def test_time_off_describe():
+    assert te.TimeOff("Vacation", "Submitted", 8.0).describe() == "Submitted Vacation"
+    assert te.TimeOff("Vacation", "Approved", 4.0).describe() == "Approved Vacation (4h)"
+
+
+def test_attach_time_off_marks_days_in_month():
+    entries = [
+        te.WorkdayDayEntry(day=date(2026, 12, 21), total_hours=8.0),
+        te.WorkdayDayEntry(day=date(2026, 12, 22), total_hours=0.0),
+    ]
+    labels = [
+        "Submitted | Vacation | 8 Hours | Monday, December 21, 2026",
+        "Approved | 12345 - PROJ | 8 Hours | Tuesday, December 22, 2026",
+        "Approved | Vacation | 8 Hours | Wednesday, December 23, 2026",  # no cell entry
+        "Approved | Vacation | 8 Hours | Monday, January 4, 2027",       # other month
+    ]
+    result = te.attach_time_off(entries, labels, 2026, 12)
+    assert [(e.day, e.time_off and e.time_off.describe()) for e in result] == [
+        (date(2026, 12, 21), "Submitted Vacation"),
+        (date(2026, 12, 22), None),
+        (date(2026, 12, 23), "Approved Vacation"),
+    ]
+
+
+def test_time_off_round_trip_and_month_replacement(tmp_path):
+    path = tmp_path / "time-off.json"
+    assert te.load_time_off(path, 2026, 12) == ({}, None)
+    vac = te.TimeOff("Vacation", "Submitted", 8.0)
+    te.save_time_off(path, 2026, 12, [
+        te.WorkdayDayEntry(day=date(2026, 12, 21), total_hours=8.0, time_off=vac),
+        te.WorkdayDayEntry(day=date(2026, 12, 22), total_hours=0.0),
+    ])
+    te.save_time_off(path, 2026, 11, [te.WorkdayDayEntry(day=date(2026, 11, 2), total_hours=8.0)])
+    days, observed_at = te.load_time_off(path, 2026, 12)
+    assert days == {date(2026, 12, 21): vac}
+    assert observed_at is not None
+
+    # A failed scrape (no entries) must not erase what was seen before.
+    te.save_time_off(path, 2026, 12, [])
+    assert te.load_time_off(path, 2026, 12)[0] == {date(2026, 12, 21): vac}
+
+    # A new scrape replaces the month, so a withdrawn request disappears.
+    te.save_time_off(path, 2026, 12, [te.WorkdayDayEntry(day=date(2026, 12, 21), total_hours=0.0)])
+    assert te.load_time_off(path, 2026, 12)[0] == {}
+    assert te.load_time_off(path, 2026, 11)[1] is not None
+
+
+@pytest.mark.parametrize(("values", "expected"), [
+    (("2026-12-21",), [21]),
+    (("21",), [21]),
+    (("21-23,28..31",), [21, 22, 23, 28, 29, 30, 31]),
+    (("2026-12-21..2026-12-23", "28 29"), [21, 22, 23, 28, 29]),
+    (("21..2026-12-22",), [21, 22]),
+    ((), []),
+])
+def test_parse_exclude_days(values, expected):
+    assert te.parse_exclude_days(values, 2026, 12) == {date(2026, 12, d) for d in expected}
+
+
+@pytest.mark.parametrize(("value", "message"), [
+    ("2027-01-04", "not in the planned month"),
+    ("32", "no day 32"),
+    ("23-21", "ends before it starts"),
+    ("Dec 21", "expected YYYY-MM-DD"),
+    ("2026-12-32", "2026-12-32"),
+])
+def test_parse_exclude_days_rejects_bad_values(value, message):
+    with pytest.raises(click.BadParameter, match=message):
+        te.parse_exclude_days((value,), 2026, 12)
+
+
 def test_parse_period_label():
     assert te._parse_period_label("May 2026") == (2026, 5)
     assert te._parse_period_label("2026-05") == (2026, 5)
@@ -706,10 +813,16 @@ def test_workflow_cli_threads_headless_and_optional_month(tmp_path, xdg, monkeyp
     assert result.exit_code == 0, result.output
     assert all(call[0][0] is None for call in calls)
     assert [call[1] for call in calls] == [
-        {"headless": False},
-        {"headless": True},
-        {"headless": False},
+        {"headless": False, "exclude": ()},
+        {"headless": True, "exclude": ()},
+        {"headless": False, "exclude": ()},
     ]
+
+    calls.clear()
+    result = CliRunner().invoke(te.main, [*base, "workflow", "2026-07", "--exclude", "6-7"])
+    assert result.exit_code == 0, result.output
+    assert calls[0][0][0] == "2026-07"
+    assert calls[0][1]["exclude"] == ("6-7",)
 
     result = CliRunner().invoke(te.main, [
         "--config", str(config_path), "--dry-run", "workflow",
@@ -1011,6 +1124,58 @@ def test_plan_show_status(tmp_path, xdg):
     result = runner.invoke(te.main, [*base, "status"])
     assert result.exit_code == 0
     assert "FY2026 status" in result.output
+
+
+def test_plan_leaves_out_workday_time_off_and_excluded_days(tmp_path, xdg):
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(GOOD_TOML)
+    records_path = tmp_path / "records.json"
+    base = ["--config", str(config_path), "--records", str(records_path)]
+    te.save_time_off(te._time_off_path(), 2026, 7, [
+        te.WorkdayDayEntry(day=date(2026, 7, 20), total_hours=8.0,
+                           time_off=te.TimeOff("Vacation", "Approved", 8.0)),
+        te.WorkdayDayEntry(day=date(2026, 7, 21), total_hours=8.0,
+                           time_off=te.TimeOff("Vacation", "Submitted", 8.0)),
+    ])
+    runner = CliRunner()
+
+    result = runner.invoke(te.main, [*base, "plan", "2026-07", "--exclude", "22,23",
+                                     "--exclude", "2026-07-03"])
+    assert result.exit_code == 0, result.output
+    assert "Approved Vacation in Workday" in result.output
+    assert "Submitted Vacation in Workday" in result.output
+    assert "Thu Jul 23  excluded" in result.output
+    assert "Fri Jul 03" not in result.output.split("FY2026")[0]  # already a config day off
+
+    month = json.loads(records_path.read_text())["months"][0]
+    assert month["working_days"] == 18
+    assert sum(month["allocation"].values()) == 18
+    assert month["days_off"] == [
+        "2026-07-03", "2026-07-20", "2026-07-21", "2026-07-22", "2026-07-23",
+    ]
+    record = te.load_records(records_path, 2026).months[0]
+    planned = te._plan_by_date(record, te.load_config(config_path))
+    assert len(planned) == 18
+    assert not {date(2026, 7, d) for d in (3, 20, 21, 22, 23)} & set(planned)
+
+    # Excluded days are not sticky; re-planning without them warns.
+    result = runner.invoke(te.main, [*base, "plan", "2026-07"])
+    assert result.exit_code == 0, result.output
+    assert "off in the previous plan: Jul 22, Jul 23" in result.output
+    assert json.loads(records_path.read_text())["months"][0]["working_days"] == 20
+
+
+def test_plan_rejects_bad_exclude(tmp_path, xdg):
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(GOOD_TOML)
+    records_path = tmp_path / "records.json"
+    result = CliRunner().invoke(te.main, [
+        "--config", str(config_path), "--records", str(records_path),
+        "plan", "2026-07", "--exclude", "2026-08-03",
+    ])
+    assert result.exit_code != 0
+    assert "not in the planned month" in result.output
+    assert not records_path.exists()
 
 
 def test_plan_dry_run_does_not_save(tmp_path, xdg):
