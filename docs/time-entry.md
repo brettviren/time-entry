@@ -55,10 +55,13 @@ project-time allocator + Workday automator. Commands:
   when the command is omitted) and then waits for the user to approve DUO
   on their device.  It skips both Workday device-trust prompts and saves state
   only after the authenticated Workday application loads.
-- `plan [YYYY-MM]` — compute & save a Hamilton/largest-remainder allocation of
-  working days to projects; store in `time-entry.json`.
+- `plan [YYYY-MM] [--exclude DAYS]` — compute & save a Hamilton/largest-remainder
+  allocation of working days to projects; store in `time-entry.json`. Leaves
+  out config `days_off`, Workday vacation recorded by the last `get`/`diff` in
+  `time-entry-time-off.json`, and any `--exclude` days (not remembered).
 - `show` / `status` — display the plan / FY-to-date totals.
-- `get [YYYY-MM]` — scrape the Workday calendar (read-only) for a month.
+- `get [YYYY-MM]` — scrape the Workday calendar (read-only) for a month and
+  record its submitted/approved vacation days for `plan`.
 - `diff [YYYY-MM]` — compare plan vs Workday, write `time-entry-diff-YYYY-MM.json`
   (the list of `DayChange`s = days needing entry).
 - `apply [YYYY-MM] [--yes] [--inspect]` — drive Workday to enter each change.
@@ -171,6 +174,18 @@ These are tenant- and version-sensitive (one flipped mid-session — see §5).
 - Day cell: `[data-automation-id="calendarDateCell-{M}-{D}"]` where **M is
   0-indexed month** (June = 5) and D is day-of-month. Cell `aria-label` carries
   the date and "Holiday"/event hints; `_extract_cell_date` parses it.
+- Cell `aria-label` prefixes seen: `Today `, `Holiday `, `Approved ` (also on
+  ordinary approved project time, so not a time-off signal), `Submitted `.
+  Event count is singular for one event: `| 1 event |`.
+- Calendar events: `button[data-automation-id="calendarevent"]`, in the
+  overlay rather than inside the day cell. `aria-label` is
+  `Status | Label | Hours | Weekday, Month D, YYYY`, e.g.
+  `Submitted | Vacation | 8 Hours | Monday, December 21, 2026` (a vacation
+  request awaiting approval) or `Approved | 12345 - PROJECT | 8 Hours | …`.
+  Other labels: `Not Submitted | Monthly Target Hours | 176 | …`,
+  `Not Submitted | Holiday | 8 | …`. `parse_time_off_event` treats
+  `Submitted`/`Approved` events labelled `Vacation` (`TIME_OFF_KINDS`) as time
+  off. The vacation day's hours label also reads `Hours: 8`.
 - Hours-so-far: `[data-automation-id="calendarDateHoursAccumulationLabel"]`.
 - Month label: `[data-automation-id="dateRangeTitle"]`; nav buttons
   `prevMonthButton` / `nextMonthButton`.
@@ -229,8 +244,9 @@ These are tenant- and version-sensitive (one flipped mid-session — see §5).
    `aria-label` and assert it contains the expected code; abort the day (and warn
    loudly) on mismatch, so typos/wrong-matches surface immediately instead of
    silently entering wrong data.
-7. **Holidays** in the plan are skipped (e.g. Juneteenth) — `_compute_diff`
-   puts them in `skipped`, not `changes`.
+7. **Holidays and vacation** in the plan are skipped (e.g. Juneteenth) —
+   `_compute_diff` puts them in `skipped`, not `changes`. A vacation day's
+   `Hours: 8` must not count as a matched project day.
 
 ---
 
@@ -276,4 +292,6 @@ DOM at each step, then script it.**
 - `time-entry.json` — saved plans/records.
 - `time-entry-auth.json` — Playwright storage_state (from `login`).
 - `time-entry-diff-YYYY-MM.json` — current month's todo list (input to `apply`).
+- `time-entry-time-off.json` — per-month Workday vacation seen by `get`/`diff`
+  (input to `plan`).
 - `workday_*.html` — debug/inspect captures (safe to delete).

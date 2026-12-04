@@ -35,7 +35,7 @@ import sys
 import tomllib
 import urllib.error
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from html.parser import HTMLParser
 from pathlib import Path
@@ -121,11 +121,27 @@ class LoginConfig:
 
 
 @dataclass
+class TimeOff:
+    "Time off (e.g. vacation) that Workday shows as requested or granted."
+
+    kind: str            # Workday time-off type, e.g. "Vacation"
+    status: str          # "Submitted" or "Approved"
+    hours: float = 0.0   # 0 when Workday's label carries no hours
+
+    def describe(self) -> str:
+        text = f"{self.status} {self.kind}"
+        if 0 < self.hours < 8:
+            text += f" ({self.hours:g}h)"
+        return text
+
+
+@dataclass
 class WorkdayDayEntry:
     day: date
     total_hours: float
     is_holiday: bool = False
     holiday_name: str = ""
+    time_off: TimeOff | None = None
 
 
 @dataclass
@@ -328,6 +344,56 @@ def save_records(path: Path, records: Records) -> None:
         fh.write("\n")
 
 
+# Time off seen in Workday by 'get'/'diff', so that the offline 'plan' can
+# leave those days out.  Keyed by "YYYY-MM"; each scrape replaces its month.
+TIME_OFF_FILENAME = "time-entry-time-off.json"
+
+
+def _time_off_path() -> Path:
+    return _xdg_dir("state") / TIME_OFF_FILENAME
+
+
+def save_time_off(path: Path, year: int, month: int, entries: list[WorkdayDayEntry]) -> None:
+    """Record the month's time off as observed in Workday.
+
+    Does nothing when no entries were scraped (e.g. an expired session), so a
+    failed read never erases what an earlier read found.
+    """
+    if not entries:
+        return
+    data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    data[f"{year:04d}-{month:02d}"] = {
+        "observed_at": datetime.now().isoformat(timespec="seconds"),
+        "days": {
+            e.day.isoformat(): {
+                "kind": e.time_off.kind,
+                "status": e.time_off.status,
+                "hours": e.time_off.hours,
+            }
+            for e in entries
+            if e.time_off is not None
+        },
+    }
+    path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def load_time_off(path: Path, year: int, month: int) -> tuple[dict[date, TimeOff], str | None]:
+    """Return ({day: TimeOff}, observed_at) for a month; empty if never observed."""
+    if not path.exists():
+        return {}, None
+    data = json.loads(path.read_text(encoding="utf-8"))
+    rec = data.get(f"{year:04d}-{month:02d}")
+    if rec is None:
+        return {}, None
+    days = {
+        date.fromisoformat(d): TimeOff(
+            kind=v.get("kind", ""), status=v.get("status", ""), hours=float(v.get("hours", 0)),
+        )
+        for d, v in rec.get("days", {}).items()
+    }
+    return days, rec.get("observed_at")
+
+
 # ---------------------------------------------------------------------------
 # Date helpers
 # ---------------------------------------------------------------------------
@@ -354,6 +420,64 @@ def get_working_days(year: int, month: int, days_off: set[date]) -> list[date]:
         for d in range(1, last + 1)
         if date(year, month, d).weekday() < 5 and date(year, month, d) not in days_off
     ]
+
+
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_DAY_NUM_RE = re.compile(r"^\d{1,2}$")
+
+
+def parse_exclude_days(values: tuple[str, ...] | list[str], year: int, month: int) -> set[date]:
+    """Parse --exclude values into dates within the given month.
+
+    Each value holds comma- or space-separated items; each item is a single
+    day or an inclusive range.  Days are ISO dates (2026-12-21) or
+    day-of-month numbers (21) in the planned month.  Ranges use ".." (either
+    form, e.g. 2026-12-21..2026-12-23 or 21..23) or "-" between day numbers
+    (21-23).
+    """
+    def one(text: str, item: str) -> date:
+        if _ISO_DATE_RE.match(text):
+            try:
+                d = date.fromisoformat(text)
+            except ValueError as exc:
+                raise click.BadParameter(f"{item!r}: {exc}", param_hint="--exclude") from exc
+        elif _DAY_NUM_RE.match(text):
+            try:
+                d = date(year, month, int(text))
+            except ValueError as exc:
+                raise click.BadParameter(
+                    f"{item!r}: no day {text} in {MONTH_NAMES[month]} {year}",
+                    param_hint="--exclude",
+                ) from exc
+        else:
+            raise click.BadParameter(
+                f"{item!r}: expected YYYY-MM-DD or a day of the month",
+                param_hint="--exclude",
+            )
+        if (d.year, d.month) != (year, month):
+            raise click.BadParameter(
+                f"{item!r} is not in the planned month {MONTH_NAMES[month]} {year}",
+                param_hint="--exclude",
+            )
+        return d
+
+    days: set[date] = set()
+    for value in values:
+        for item in re.split(r"[,\s]+", value.strip()):
+            if not item:
+                continue
+            if ".." in item:
+                lo, _, hi = item.partition("..")
+            elif re.match(r"^\d{1,2}-\d{1,2}$", item):
+                lo, _, hi = item.partition("-")
+            else:
+                lo = hi = item
+            start, end = one(lo, item), one(hi, item)
+            if start > end:
+                raise click.BadParameter(f"{item!r}: range ends before it starts",
+                                         param_hint="--exclude")
+            days.update(start + timedelta(days=i) for i in range((end - start).days + 1))
+    return days
 
 
 def get_weeks_in_month(year: int, month: int, days_off: set[date]) -> list[tuple[date, list[date]]]:
@@ -536,10 +660,10 @@ def display_calendar(
 ) -> None:
     fy = fy_of(year, month)
     days_off_set = set(record.days_off)
-    holiday_count = sum(
+    off_count = sum(
         1 for d in record.days_off if d.year == year and d.month == month and d.weekday() < 5
     )
-    extra = f"  ({holiday_count} holiday{'s' if holiday_count != 1 else ''})" if holiday_count else ""
+    extra = f"  ({off_count} day{'s' if off_count != 1 else ''} off)" if off_count else ""
     print(f"\nFY{fy}  {MONTH_NAMES[month]} {year}    {record.working_days} working days{extra}\n")
 
     # Calendar grid
@@ -640,6 +764,7 @@ def display_workday_get(
     monday = first - timedelta(days=first.weekday())
     total_hours = 0.0
     found_days = entered_days = holiday_days = empty_days = 0
+    time_off_days: list[WorkdayDayEntry] = []
 
     while monday <= last:
         date_row = "".join(_cell(monday + timedelta(days=i), month, days_off_set) for i in range(5))
@@ -656,6 +781,9 @@ def display_workday_get(
             if e.is_holiday:
                 holiday_days += 1
                 wd_slots.append("    ")   # date row already shows [DD]
+            elif e.time_off is not None:
+                time_off_days.append(e)
+                wd_slots.append(f"{e.time_off.kind[:3].lower():>4}")
             elif e.total_hours > 0:
                 entered_days += 1
                 total_hours += e.total_hours
@@ -683,9 +811,16 @@ def display_workday_get(
     summary_parts = [f"{entered_days} entered ({total_hours:.0f} h)"]
     if holiday_days:
         summary_parts.append(f"{holiday_days} holiday")
+    if time_off_days:
+        summary_parts.append(f"{len(time_off_days)} time off")
     if empty_days:
         summary_parts.append(f"{empty_days} empty")
     print(f"\nWorkday {MONTH_NAMES[month]}: {', '.join(summary_parts)}")
+    for e in time_off_days:
+        print(f"  {e.day.strftime('%a %b %d')}  {e.time_off.describe()}")
+    planned_off = [e.day for e in time_off_days if e.day not in days_off_set] if record else []
+    if planned_off:
+        print("(plan includes time-off days — run 'plan' again to leave them out)")
     if not entries:
         print("(no cells found — see the saved HTML to identify the right selectors)")
     if record is None:
@@ -726,10 +861,10 @@ def _compute_diff(
     Returns (changes, matched, skipped).
     - changes: days that need action (set or update)
     - matched: plan days already at 8h in Workday
-    - skipped: holidays not in plan
+    - skipped: planned days that Workday shows as a holiday or time off
     """
     wd_hours: dict[date, float] = {e.day: e.total_hours for e in entries}
-    wd_holidays: set[date] = {e.day for e in entries if e.is_holiday}
+    wd_holidays: set[date] = {e.day for e in entries if e.is_holiday or e.time_off}
 
     changes: list[DayChange] = []
     matched: list[date] = []
@@ -883,12 +1018,84 @@ async def _extract_cell_date(cell) -> date | None:
     return None
 
 
+# Time-off calendar events that mark a day as not available for project time.
+# Workday shows a vacation request as "Submitted" until a supervisor approves
+# it, after which it shows "Approved".  Other statuses (e.g. "Not Submitted")
+# do not exclude the day.
+TIME_OFF_KINDS = ("Vacation",)
+TIME_OFF_STATUSES = ("Submitted", "Approved")
+
+_EVENT_DATE_RE = re.compile(
+    r"^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday),\s+"
+    r"([A-Za-z]+ \d{1,2}, \d{4})$"
+)
+_EVENT_HOURS_RE = re.compile(r"^(\d+(?:\.\d+)?)(?:\s*Hours?)?$", re.IGNORECASE)
+
+
+def parse_time_off_event(aria: str) -> tuple[date, TimeOff] | None:
+    """Parse a calendar event aria-label into (day, TimeOff) if it is time off.
+
+    Calendar events (data-automation-id="calendarevent") are labeled
+    "Status | Label | Hours | Weekday, Month D, YYYY", for example
+    "Submitted | Vacation | 8 Hours | Monday, December 21, 2026".  Only
+    submitted or approved events of a TIME_OFF_KINDS type count.
+    """
+    parts = [p.strip() for p in aria.split("|")]
+    if len(parts) < 3:
+        return None
+    status, kind = parts[0], parts[1]
+    if status.lower() not in {s.lower() for s in TIME_OFF_STATUSES}:
+        return None
+    if kind.lower() not in {k.lower() for k in TIME_OFF_KINDS}:
+        return None
+    m = _EVENT_DATE_RE.match(parts[-1])
+    if m is None:
+        return None
+    try:
+        day = datetime.strptime(m.group(1), "%B %d, %Y").date()
+    except ValueError:
+        return None
+    hours = 0.0
+    for part in parts[2:-1]:
+        hm = _EVENT_HOURS_RE.match(part)
+        if hm:
+            hours = float(hm.group(1))
+            break
+    return day, TimeOff(kind=kind, status=status, hours=hours)
+
+
+def attach_time_off(
+    entries: list[WorkdayDayEntry], event_labels: list[str], year: int, month: int,
+) -> list[WorkdayDayEntry]:
+    """Mark entries with time off found in calendar event labels for the month.
+
+    Days with time off but no day entry get one, so time off is never lost.
+    Returns the entries sorted by day.
+    """
+    by_day = {e.day: e for e in entries}
+    for aria in event_labels:
+        parsed = parse_time_off_event(aria)
+        if parsed is None:
+            continue
+        day, off = parsed
+        if (day.year, day.month) != (year, month):
+            continue
+        entry = by_day.get(day)
+        if entry is None:
+            entry = by_day[day] = WorkdayDayEntry(day=day, total_hours=0.0)
+        if entry.time_off is None:
+            entry.time_off = off
+        else:
+            entry.time_off.hours += off.hours
+    return sorted(by_day.values(), key=lambda e: e.day)
+
+
 async def _scrape_calendar(page, year: int, month: int) -> list[WorkdayDayEntry]:
     """
     Read all day cells for the target month using confirmed BNL Workday selectors.
     Hours come from [data-automation-id="calendarDateHoursAccumulationLabel"].
-    Calendar event details (project label, approval status) are loaded dynamically
-    and absent in a static snapshot; a future enhancement can click each cell.
+    Time off (vacation) comes from the aria-labels of the calendar event
+    buttons, which sit in an overlay rather than inside the day cells.
     """
     cells = page.locator('[data-automation-id^="calendarDateCell-"]')
     count = await cells.count()
@@ -908,7 +1115,7 @@ async def _scrape_calendar(page, year: int, month: int) -> list[WorkdayDayEntry]
         is_holiday = aria.startswith("Holiday ")
         holiday_name = ""
         if is_holiday:
-            hm = re.search(r'\| \d+ events \| (.+?) \| Hours:', aria)
+            hm = re.search(r'\| \d+ events? \| (.+?)(?: \| Hours:|$)', aria)
             if hm:
                 holiday_name = hm.group(1).strip()
 
@@ -932,8 +1139,13 @@ async def _scrape_calendar(page, year: int, month: int) -> list[WorkdayDayEntry]
             holiday_name=holiday_name,
         ))
 
-    entries.sort(key=lambda e: e.day)
-    return entries
+    try:
+        event_labels = await page.locator('[data-automation-id="calendarevent"]').evaluate_all(
+            "els => els.map(e => e.getAttribute('aria-label') || '')")
+    except Exception as e:
+        print(f"[warn] Could not read calendar events; time off not detected: {e}")
+        event_labels = []
+    return attach_time_off(entries, event_labels, year, month)
 
 
 async def _navigate_to_month(page, year: int, month: int) -> None:
@@ -2046,7 +2258,16 @@ def cmd_holidays(
         print(f"Added {len(added)} holidays to days_off in {config_path}.")
 
 
-def cmd_plan(month_str: str | None, dry_run: bool, config: Config, records: Records, records_path: Path) -> None:
+def cmd_plan(
+    month_str: str | None,
+    dry_run: bool,
+    config: Config,
+    records: Records,
+    records_path: Path,
+    exclude: tuple[str, ...] = (),
+    time_off_path: Path | None = None,
+) -> None:
+    """Plan a month, leaving out config days_off, Workday time off and --exclude days."""
     year, month = parse_month(month_str, date.today())
     fy = fy_of(year, month)
     if fy != config.fiscal_year:
@@ -2055,13 +2276,46 @@ def cmd_plan(month_str: str | None, dry_run: bool, config: Config, records: Reco
             file=sys.stderr,
         )
 
-    allocation = compute_allocation(year, month, config, records)
-    working = get_working_days(year, month, config.days_off)
-    weeks = get_weeks_in_month(year, month, config.days_off)
+    excluded = parse_exclude_days(exclude, year, month)
+    time_off, observed_at = load_time_off(time_off_path or _time_off_path(), year, month)
+
+    def is_new_day_off(d: date) -> bool:
+        return d.weekday() < 5 and d not in config.days_off
+
+    off_notes = [
+        (d, off.describe() + " in Workday") for d, off in time_off.items() if is_new_day_off(d)
+    ] + [
+        (d, "excluded") for d in excluded if is_new_day_off(d) and d not in time_off
+    ]
+    if off_notes:
+        seen = f" (as of {observed_at.replace('T', ' ')})" if observed_at else ""
+        print(f"Leaving out {len(off_notes)} day(s){seen}:")
+        for d, why in sorted(off_notes):
+            print(f"  {d.strftime('%a %b %d')}  {why}")
+
+    plan_config = replace(config, days_off=config.days_off | set(time_off) | excluded)
+    days_off = plan_config.days_off
+
+    allocation = compute_allocation(year, month, plan_config, records)
+    working = get_working_days(year, month, days_off)
+    weeks = get_weeks_in_month(year, month, days_off)
     week_schedule = assign_weeks(allocation, weeks, config.projects)
     days_off_in_month = sorted(
-        d for d in config.days_off if d.year == year and d.month == month and d.weekday() < 5
+        d for d in days_off if d.year == year and d.month == month and d.weekday() < 5
     )
+
+    # Days off are not sticky: one excluded in an earlier plan of this month
+    # (and not seen as Workday time off now) becomes a workday again.
+    previous = next((m for m in records.months if (m.year, m.month) == (year, month)), None)
+    if previous is not None:
+        back = sorted(set(previous.days_off) - set(days_off_in_month))
+        if back:
+            print(
+                "Note: now planned as workdays, but off in the previous plan: "
+                + ", ".join(d.strftime("%b %d") for d in back)
+                + ".  Use --exclude to keep them off.",
+                file=sys.stderr,
+            )
 
     record = MonthRecord(
         year=year,
@@ -2176,6 +2430,7 @@ def cmd_get(
         debug_path,
         headless=headless,
     ))
+    save_time_off(_time_off_path(), year, month, entries)
     record = next((m for m in records.months if m.year == year and m.month == month), None)
     display_workday_get(year, month, entries, config, record)
 
@@ -2209,12 +2464,21 @@ def cmd_diff(
         debug_path,
         headless=headless,
     ))
+    save_time_off(_time_off_path(), year, month, entries)
 
     plan = _plan_by_date(record, config)
     changes, matched, skipped = _compute_diff(entries, plan)
 
     diff_path = _xdg_dir("state") / f"time-entry-diff-{year:04d}-{month:02d}.json"
     display_diff(year, month, changes, matched, skipped, diff_path)
+    planned_off = sorted(e.day for e in entries if e.time_off is not None and e.day in plan)
+    if planned_off:
+        print(
+            "Warning: the plan assigns project time to day(s) Workday shows as time off: "
+            + ", ".join(d.strftime("%b %d") for d in planned_off)
+            + ".  They are skipped; run 'time-entry plan' again to reallocate the month.",
+            file=sys.stderr,
+        )
     return changes
 
 
@@ -2324,11 +2588,15 @@ def cmd_workflow(
     records_path: Path,
     headless: bool = True,
     login_headless: bool | None = True,
+    exclude: tuple[str, ...] = (),
 ) -> None:
     """Run the interactive monthly workflow with destructive confirmation gates."""
+    if exclude:
+        # Validate before the slow login so a typo fails fast.
+        parse_exclude_days(exclude, *parse_month(month_str, date.today()))
     cmd_login(auth_state, config, headless=login_headless)
     cmd_get(month_str, auth_state, config, records, headless=headless)
-    cmd_plan(month_str, False, config, records, records_path)
+    cmd_plan(month_str, False, config, records, records_path, exclude=exclude)
     changes = cmd_diff(month_str, auth_state, config, records, headless=headless)
 
     if changes and not click.confirm("Do you want to apply this?", default=False):
@@ -2439,13 +2707,27 @@ def _browser_headless(ctx, default: bool) -> bool:
     return default if selected is None else selected
 
 
+_EXCLUDE_HELP = (
+    "Leave these otherwise-available workdays out of the plan, e.g. before "
+    "requesting them as vacation.  Days are YYYY-MM-DD or day-of-month numbers; "
+    "ranges use '..' (or '-' between day numbers); separate with commas or "
+    "repeat the option.  Example: --exclude 21-23,28..31"
+)
+
+
 @main.command()
 @click.argument("month", required=False, metavar="YYYY-MM")
+@click.option("--exclude", "exclude", multiple=True, metavar="DAYS", help=_EXCLUDE_HELP)
 @click.pass_context
-def plan(ctx, month):
-    """Compute (and save) allocation for a month."""
+def plan(ctx, month, exclude):
+    """Compute (and save) allocation for a month.
+
+    Weekends, config days_off, and days that the last 'get' or 'diff' saw
+    as submitted or approved vacation in Workday are not planned.
+    """
     config, records = _ctx_load(ctx)
-    cmd_plan(month, ctx.obj["dry_run"], config, records, ctx.obj["records_path"])
+    cmd_plan(month, ctx.obj["dry_run"], config, records, ctx.obj["records_path"],
+             exclude=exclude)
 
 
 @main.command()
@@ -2563,8 +2845,10 @@ def submit(ctx, month, yes):
 
 @main.command()
 @click.argument("month", required=False, metavar="YYYY-MM")
+@click.option("--exclude", "exclude", multiple=True, metavar="DAYS",
+              help="Passed to the plan step; see 'plan --help'.")
 @click.pass_context
-def workflow(ctx, month):
+def workflow(ctx, month, exclude):
     """Run login through submission with confirmation prompts."""
     if ctx.obj["dry_run"]:
         raise click.UsageError(
@@ -2579,6 +2863,7 @@ def workflow(ctx, month):
         ctx.obj["records_path"],
         headless=_browser_headless(ctx, default=True),
         login_headless=_browser_headless(ctx, default=True),
+        exclude=exclude,
     )
 
 
