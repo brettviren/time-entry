@@ -46,7 +46,7 @@ time-entry <command> --help
 The typical monthly workflow:
 
 #+begin_example
-time-entry login         # opens a browser for SSO+2FA, saves the session
+time-entry login         # fills SSO; approve the DUO push to save the session
 time-entry plan          # compute and save this month's allocation
 time-entry get           # read what Workday currently holds
 time-entry diff          # plan vs Workday, saved as a diff JSON
@@ -65,13 +65,13 @@ time-entry --headed get
 time-entry --headed apply --yes
 #+end_example
 
-=workflow= is the exception: it remains headed by default and accepts
-=--headless= as an opt-in for its post-login browser steps.  Because
+=workflow= also runs headlessly by default, including login. Use the top-level
+=--headed= option to complete SSO in a visible browser. Because
 inspection requires visual interaction, invoke it as =time-entry --headed
 apply --inspect=.
 
 =login= supports two modes, selected by =mode= in the config's =[login]=
-section (the default) and overridable per run with =time-entry login
+section (headless by default) and overridable per run with =time-entry login
 --headed= / =--headless=:
 
 - =headed= — opens a visible browser; you complete SSO and DUO manually.
@@ -112,7 +112,7 @@ As a shortcut for the full sequence, use:
 
 #+begin_example
 time-entry workflow
-time-entry --headless workflow  # only a headed login opens a visible window
+time-entry --headed workflow  # visible login and browser steps
 #+end_example
 
 This runs =login=, =get=, =plan= and =diff=.  If changes remain, it asks =Do you

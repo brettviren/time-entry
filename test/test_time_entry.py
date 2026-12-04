@@ -224,7 +224,7 @@ def test_load_config_reports_template_parse_errors(tmp_path):
 
 
 def test_load_config_login_defaults(config):
-    assert config.login.mode == "headed"
+    assert config.login.mode == "headless"
     assert config.login.username == ""
     assert config.login.password_command is None
 
@@ -688,6 +688,70 @@ def test_headless_login_skips_remember_device_before_saving_session(capsys):
     assert "Remember Device?" in capsys.readouterr().out
 
 
+def test_headless_login_requests_push_after_duo_frame_loads(capsys):
+    class FakeLocator:
+        def __init__(self, page, selector):
+            self.page = page
+            self.selector = selector
+
+        @property
+        def first(self):
+            return self
+
+        async def count(self):
+            return int(self.page.pushed and self.selector in te._WORKDAY_READY_SELECTORS)
+
+        async def is_visible(self):
+            return self.selector == te._DUO_PUSH_SELECTORS[0]
+
+        async def click(self, timeout):
+            assert timeout == 5_000
+            self.page.pushed = True
+
+    class LoginPage:
+        url = "https://identity.example.com/login"
+        pushed = False
+        elapsed = False
+
+        @property
+        def frames(self):
+            return [self] if self.elapsed else []
+
+        def locator(self, selector):
+            return FakeLocator(self, selector)
+
+        async def title(self):
+            return "Login"
+
+        async def wait_for_timeout(self, _timeout):
+            self.elapsed = True
+            if self.pushed:
+                self.url = "https://www.myworkday.com/bnl/d/pex/home.htmld"
+
+    page = LoginPage()
+    assert te.asyncio.run(te._wait_for_workday_session(page, timeout_s=6))
+    assert page.pushed
+    assert "Requested a DUO push." in capsys.readouterr().out
+
+
+def test_headless_uses_full_chromium_build():
+    calls = []
+
+    class Chromium:
+        async def launch(self, **kwargs):
+            calls.append(kwargs)
+
+    class Playwright:
+        chromium = Chromium()
+
+    te.asyncio.run(te._launch_chromium(Playwright(), headless=True))
+    te.asyncio.run(te._launch_chromium(Playwright(), headless=False))
+    assert calls == [
+        {"headless": True, "channel": "chromium"},
+        {"headless": False},
+    ]
+
+
 def test_headless_login_skips_consecutive_remember_device_pages(capsys):
     class FakeLocator:
         def __init__(self, page, selector):
@@ -813,9 +877,9 @@ def test_workflow_cli_threads_headless_and_optional_month(tmp_path, xdg, monkeyp
     assert result.exit_code == 0, result.output
     assert all(call[0][0] is None for call in calls)
     assert [call[1] for call in calls] == [
-        {"headless": False, "exclude": ()},
-        {"headless": True, "exclude": ()},
-        {"headless": False, "exclude": ()},
+        {"headless": True, "login_headless": True, "exclude": ()},
+        {"headless": True, "login_headless": True, "exclude": ()},
+        {"headless": False, "login_headless": False, "exclude": ()},
     ]
 
     calls.clear()
@@ -894,6 +958,29 @@ def test_workflow_repeats_apply_until_diff_is_clean(tmp_path, config, monkeypatc
         ("Do you want to apply this?", False),
         ("Do you want to submit this?", False),
     ]
+
+
+def test_workflow_passes_explicit_browser_mode_to_login(tmp_path, config, monkeypatch):
+    login_modes = []
+    monkeypatch.setattr(
+        te, "cmd_login", lambda *_args, headless: login_modes.append(headless)
+    )
+    monkeypatch.setattr(te, "cmd_get", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(te, "cmd_plan", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(te, "cmd_diff", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(te.click, "confirm", lambda *_args, **_kwargs: False)
+
+    for mode in (None, True, False):
+        te.cmd_workflow(
+            "2026-07",
+            tmp_path / "auth.json",
+            config,
+            te.Records(fiscal_year=2026),
+            tmp_path / "records.json",
+            login_headless=mode,
+        )
+
+    assert login_modes == [None, True, False]
 
 
 def test_workflow_submit_is_optional_after_clean_diff(tmp_path, config, monkeypatch):
@@ -1357,7 +1444,7 @@ def test_headed_login_does_not_run_password_command(tmp_path, config, monkeypatc
         calls.append(True)
 
     monkeypatch.setattr(te, "_do_login", fake_headed)
-    te.cmd_login(tmp_path / "auth.json", config)
+    te.cmd_login(tmp_path / "auth.json", config, headless=False)
     assert calls == [True]
 
 
