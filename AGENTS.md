@@ -25,3 +25,60 @@ Pytest discovers `test_*.py` files under `test/`; name individual tests `test_<b
 ## Commit & Pull Request Guidelines
 
 Recent commits use short, imperative, sentence-case subjects such as `Improve first-run setup errors`. Keep each commit focused and explain non-obvious behavior in the body. Pull requests should summarize the change, list verification commands, and call out config/state migrations. For Workday UI changes, include sanitized selector evidence or screenshots and the tested tenant flow; never commit auth state, real project codes, or captured pages containing sensitive data.
+
+<!-- BEGIN KATA (managed by `kata init --with-agents`) -->
+Use kata for changes, not questions, explanations, or no-change reviews.
+
+Before a change, search for an issue:
+
+    kata search "<one or two distinctive words>" --agent
+
+Search matches every word. Reuse an open issue or create one:
+
+    kata create "<title>" --body "<what and why>" --idempotency-key <key> --agent
+
+Use --priority, not p0-p4 or priority: labels.
+
+Reuse look-alikes unless the work differs (--force-new).
+Link related work with --related <ref> or its parent with --parent <ref>.
+
+Claim before you work:
+
+    kata claim <ref> --if-unowned --ttl 2h --agent
+
+Renew before expiry by claiming again with --ttl, without --if-unowned.
+When asked only to record something, create the issue and stop.
+
+Comment only with findings a later reader needs. Use a quoted heredoc;
+replies such as --reply c:<id> take --body-stdin too:
+
+    kata comment <ref> --body-stdin --agent <<-'EOF'
+	<finding>
+	EOF
+
+Correct your own comment with kata comment edit <ref> <comment-uid>. Keep
+live status in work.attention_msg and an open PR's URL in work.pr_url:
+
+    kata meta set <ref> work.attention_msg "<what remains>"
+    kata meta set <ref> work.pr_url <url>
+
+Before replacing the URL, clear work.pr_state. The tool with forge access
+records open (including draft and queued PRs), merged, or closed.
+
+A PR that is open and not merged is unfinished. If you stop before the work is
+done, leave the issue open, update work.attention and work.attention_msg, and
+run kata label add <ref> needs-review.
+
+Close a done issue that has a PR with --pr <url>; otherwise --commit <sha> or
+--test "<command>" is valid evidence.
+
+Close verified work with a message of 40+ characters and evidence.
+For work without a PR:
+
+    kata close <ref> --done --message "<what changed and how you verified it>" --test "<command>" --agent
+
+Run kata delete or kata purge only when the user asks for that exact action.
+
+For subagents, inboxes, attention signals, scheduling, and relationship rules,
+run kata quickstart.
+<!-- END KATA -->
